@@ -138,6 +138,14 @@ export function createRoomService({
 
     const key = typeof input.clientRequestKey === 'string' ? input.clientRequestKey.trim() : '';
     if (input.clientRequestKey !== undefined && (!key || key.length > 256)) return fail('room_input_invalid', {field:'clientRequestKey'});
+    const intro = input.botIntroduction;
+    if (intro !== undefined) {
+      if (ctx.requestSource !== 'user' || !key || memberAgentIds.length !== 1) return fail('room_actor_forbidden');
+      const shortText = (value, limit) => typeof value === 'string' && value.trim().length > 0 && value.length <= limit;
+      if (!intro || typeof intro !== 'object' || Object.keys(intro).some(k => !['text', 'suggestions'].includes(k))
+        || !shortText(intro.text, 1200) || !Array.isArray(intro.suggestions) || intro.suggestions.length > 4
+        || !intro.suggestions.every(s => shortText(s, 120))) return fail('room_input_invalid', { field: 'botIntroduction' });
+    }
     // Stable, actor-scoped identity makes retries survive a lost response and
     // restart without granting access to another owner's creation operation.
     const keyedRoomId = key ? 'room-' + createHash('sha256').update(JSON.stringify([ctx.requestSource,ctx.actor.kind==='user'?ctx.actor.userId:ctx.actor.service,key])).digest('hex').slice(0,32) : null;
@@ -148,6 +156,11 @@ export function createRoomService({
         const priorAgents = activeMembers(prior.roomId).filter(member=>member.subject.kind==='agent').map(member=>member.subject.logicalAgentId).sort();
         const sameMembers = JSON.stringify(priorAgents) === JSON.stringify([...uniqueAgents].sort());
         if (prior.status!=='active' || prior.title!==title || (prior.description??'')!==(input.description??'') || !sameMembers) return fail('room_create_request_conflict');
+        if (intro) {
+          const first = store.getMessageByIdempotency(prior.roomId, 'bot-introduction');
+          if (first?.sourceRef?.kind !== 'bot_introduction' || first.text !== intro.text
+            || JSON.stringify(first.sourceRef.suggestions) !== JSON.stringify(intro.suggestions)) return fail('room_create_request_conflict');
+        }
         return {ok:true,reused:true,...snapshotWithMembers(prior)};
       }
     }
@@ -209,6 +222,17 @@ export function createRoomService({
     store.withTransaction(() => {
       store.insertRoom(room);
       for (const member of members) store.insertMember(member);
+      if (intro) {
+        const sender = { kind: 'agent', logicalAgentId: memberAgentIds[0] };
+        const message = {
+          messageId: `rm-${randomUUID()}`, roomId: room.roomId, threadId: `thread-${room.roomId}`, sender,
+          kind: 'text', text: intro.text, contextScope: { kind: 'room_only' }, mentions: [], responsePolicy: 'none',
+          sourceRef: { kind: 'bot_introduction', suggestions: intro.suggestions }, idempotencyKey: 'bot-introduction',
+          roomSequence: store.nextRoomSequence(room.roomId), discussionEpoch: room.discussionEpoch, createdAt: timestamp,
+        };
+        store.insertMessage(message);
+        for (const delivery of buildDeliveries(room, message, sender, ctx.hostParticipantId)) store.insertDelivery(delivery);
+      }
     });
 
     return { ok: true, ...snapshotWithMembers(room) };
@@ -656,6 +680,7 @@ export function createRoomService({
     }
 
     const idempotencyKey = input.idempotencyKey;
+    if (input.sourceRef?.kind === 'bot_introduction' || idempotencyKey === 'bot-introduction') return fail('room_actor_forbidden');
     if((input.sourceRef?.artifactFileId!==undefined||typeof idempotencyKey==='string'&&idempotencyKey.startsWith('aimp-artifact:'))
       &&relayAuthorization!==aimpArtifactAuthorization)return fail('room_actor_forbidden');
     if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {

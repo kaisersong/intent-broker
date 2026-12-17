@@ -210,7 +210,7 @@ export function createServer({
           return;
         }
         if (req.method === 'GET' && pathname === '/rooms/workspace-protocol' && roomService.workspace) {
-          writeJson(res,200,{ok:true,protocols:{room_workspace_v1:{contextVersion:1,resultVersion:1,releaseVersion:1}},capabilities:['external-agent-messages','room-metadata-cas','message-revision-cas','workspace-cas','conversation-context','bot-private-messages','owner-agent-relay','execution-claims','commit-tickets','physical-release','read-grants',...(authenticateShared && roomService.shared?.ready() ? SHARED_ROOM_CAPABILITIES : [])]});
+          writeJson(res,200,{ok:true,protocols:{room_workspace_v1:{contextVersion:1,resultVersion:1,releaseVersion:1}},capabilities:['bot-introduction','external-agent-messages','room-metadata-cas','message-revision-cas','workspace-cas','conversation-context','bot-private-messages','owner-agent-relay','execution-claims','commit-tickets','physical-release','read-grants',...(authenticateShared && roomService.shared?.ready() ? SHARED_ROOM_CAPABILITIES : [])]});
           return;
         }
 
