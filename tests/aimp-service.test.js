@@ -94,13 +94,19 @@ test('real broker chat bytes require live execution and independent verification
   assert.equal(aimp.chat(deliverFile,agent('a')).message.messageId,deliveredFile.message.messageId);
   artifacts.push({ref:`message://${roomId}/${deliveredFile.message.messageId}`,version:1,sha256:sha256(deliveredFile.message.text),media_type:'text/plain'});
   assert.equal(aimp.submit(next(task,'deliver',{draft:false,caveats:[]},{...admission,epoch:999,artifacts}),agent('a')).ok,false);
-  task=aimp.submit(next(task,'deliver',{draft:false,caveats:[]},{...admission,artifacts}),agent('a')).task;
+  const delivery=next(task,'deliver',{draft:false,caveats:[]},{...admission,artifacts,deliveryRecordedAt:'2099-01-01T00:00:00.000Z'});
+  const recorded=aimp.submit(delivery,agent('a'));
+  task=recorded.task;
+  assert.equal(task.deliveryRecordedAt,recorded.receipt.recorded_at);
+  assert.notEqual(task.deliveryRecordedAt,delivery.deliveryRecordedAt);
+  assert.equal(aimp.submit(delivery,agent('a')).task.deliveryRecordedAt,task.deliveryRecordedAt);
   assert.equal(task.state,'delivered');assert.equal(aimp.chat({...admission,text:'late'},agent('a')).ok,false);
   assert.equal(aimp.submit(next(task,'review',{decision:'pass',findings:[],trust_root:task.reviewer}),user).code,'aimp_artifacts_unverified');
   assert.equal(aimp.verifyDelivery({taskRef:task.taskRef},agent('a')).ok,false);
   assert.equal(aimp.verifyDelivery({taskRef:task.taskRef},user).ok,true);
   task=aimp.getTask(task.taskRef,user).task;
   assert.equal(aimp.submit(next(task,'review',{decision:'pass',findings:[],trust_root:task.reviewer}),user).task.state,'accepted');
+  assert.equal(aimp.getTask(task.taskRef,user).task.deliveryRecordedAt,recorded.receipt.recorded_at);
   aimp.publish();assert.equal(room.getCollaborationRoom({roomId},user).messages.length,2,'only the reply and its file appear in chat');
   assert.equal(aimp.verifyThread('thread-2').ok,true);
  }finally{aimp.close();room.close();rmSync(dir,{recursive:true,force:true});}
@@ -142,5 +148,45 @@ test('lease sizing follows remaining deadline, caps at 30 minutes and never revi
    assert.equal(aimp.heartbeat({roomId,taskRef:task.taskRef,epoch:run.task.epoch,bindingRevision:1,hostFence:1},agent('a')).ok,false);
    aimp.sweep();assert.equal(aimp.checkExecution({roomId,taskRef:task.taskRef,epoch:run.task.epoch,bindingRevision:1,hostFence:1},agent('a')).ok,false);
   }
+ }finally{aimp.close();room.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('a resume must refer to the current blocked head, with resolved effects and remaining authority',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'aimp-resume-')),dbPath=join(dir,'broker.sqlite');
+ const store=createRoomStore({dbPath});store.migrate();
+ const room=createRoomService({store}),roomId=room.createRoom({title:'test',memberAgentIds:['a']},user).room.roomId;
+ let index=0,now=Date.now();
+ const aimp=createAimpService({dbPath,roomService:room,now:()=>now});
+ const base={roomId,threadId:'resume-test'};
+ const next=(task,act,data)=>({
+  ...base,id:'msg_'+String(++index).padStart(32,'0'),act,body:act,
+  ...(task?{taskRef:task.taskRef,targetEvent:{id:task.headId,hash:task.headHash}}:{}),
+  payload:{kind:'task.'+act+'@1',must_understand:true,...data}
+ });
+ const park=task=>aimp.submit(next(task,'escalate',{reason_code:'pending',evidence:{},mandatory:false}),agent('a')).task;
+ const resume=task=>next(task,'resume',{resolved_causes:['pending'],authorization:{kind:'test'}});
+ try{
+  aimp.configure({roomId,expectedRevision:0,goal:'test',allowedActions:['discussion'],maxRuns:6},user);
+  let task=aimp.submit(next(null,'request',{description:'proposal',expires:new Date(now+30000).toISOString(),deadline:new Date(now+60000).toISOString(),budget:'none',acceptance:{predicates:[]},assignee:'agent://kteam.local/a',reviewer:'human://kteam.local/user.local'}),user).task;
+  task=aimp.submit(next(task,'accept',{terms_hash:task.termsHash,caveats:[]}),agent('a')).task;
+  task=aimp.beginExecution({roomId,taskRef:task.taskRef,requestId:'run',expectedRevision:task.revision,bindingRevision:1,hostFence:1},agent('a')).task;
+  const admission={roomId,taskRef:task.taskRef,bindingRevision:1,hostFence:1,epoch:task.epoch,effectId:'external'};
+  assert.equal(aimp.effect({...admission,state:'registered',logicalAction:'report',clauseVersion:1,externalIdempotencyKey:'report'},agent('a')).ok,true);
+  assert.equal(aimp.effect({...admission,state:'executing'},agent('a')).ok,true);
+  task=park(aimp.getTask(task.taskRef,user).task);
+  assert.equal(aimp.effect({...admission,state:'completed',logicalAction:'other',evidence:{}},agent('a')).code,'aimp_effect_conflict');
+  assert.equal(aimp.effect({...admission,state:'completed',roomId:'foreign',evidence:{}},agent('a')).code,'aimp_effect_scope_mismatch');
+  assert.equal(aimp.submit(resume(task),user).code,'aimp_effect_unresolved');
+  assert.equal(aimp.effect({...admission,state:'completed',evidence:{kind:'test-receipt'}},agent('a')).ok,true);
+  assert.equal(aimp.submit(resume(task),user).code,'aimp_resume_forbidden');
+  task=aimp.getTask(task.taskRef,user).task;
+  const command=resume(task);
+  const reply=aimp.submit(command,user);
+  assert.equal(reply.task.state,'committed');
+  assert.equal(aimp.submit(command,user).reused,true);
+  task=park(reply.task);
+  now+=60000;
+  assert.equal(aimp.submit(resume(task),user).code,'aimp_terms_expired');
+  assert.equal(aimp.getTask(task.taskRef,user).task.state,'blocked');
  }finally{aimp.close();room.close();rmSync(dir,{recursive:true,force:true});}
 });

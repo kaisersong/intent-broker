@@ -69,6 +69,12 @@ export function createAimpService({dbPath,roomService,now=Date.now}={}){
   const chainHash=sha256(signatureBytes('record',sequencing));
   event.sequencing={...sequencing,sig:signProjection('record',sequencing,key.privateKey)};
   db.prepare('INSERT INTO aimp_events VALUES(?,?,?,?,?,?,?,?)').run(event.id,event.room_id,event.thread_id,event.task_ref??null,sequencing.seq,term,chainHash,JSON.stringify(event));
+  // A receipt is timed by the sequencer, independently from later reviews,
+  // heartbeat/observation timestamps and the sender's local clock.
+  if(task&&event.act==='deliver'){
+   task.deliveryRecordedAt=sequencing.recorded_at;
+   delete task.artifactVerification;
+  }
   if(task){task.revision=(task.revision??0)+1;task.headId=event.id;task.headHash=intentHash;task.updatedAt=new Date(now()).toISOString();saveTask(task);}
   db.prepare('INSERT INTO aimp_outbox(id,room_id,actor_json,event_json) VALUES(?,?,?,?)').run(event.id,event.room_id,JSON.stringify(ctx),JSON.stringify(event));
   return {ok:true,event,task,receipt:{...sequencing,chain_hash:chainHash,signature:event.sequencing.sig}};
@@ -163,6 +169,9 @@ export function createAimpService({dbPath,roomService,now=Date.now}={}){
      task.previousState??=task.state;task.blockReasons=[...new Set([...(task.blockReasons??[]),payload.reason_code])];task.state='blocked';task.epoch++;
     }else if(input.act==='resume'){
      if(sender!==task.principal||task.state!=='blocked'||!Array.isArray(payload.resolved_causes)||(task.blockReasons??[]).some(reason=>!payload.resolved_causes.includes(reason)))return failed('aimp_resume_forbidden');
+     if(task.headId!==input.targetEvent.id||task.scopeEpoch!==contract.scopeEpoch||task.executionFrozen)return failed('aimp_resume_forbidden');
+     if(Date.parse(task.terms.deadline)<=now())return failed('aimp_terms_expired');
+     if(db.prepare('SELECT value_json FROM aimp_effects WHERE task_ref=?').all(task.taskRef).some(r=>['executing','unknown'].includes(JSON.parse(r.value_json).state)))return failed('aimp_effect_unresolved');
      task.state=task.previousState==='working'?'committed':task.previousState;delete task.previousState;task.blockReasons=[];task.epoch++;
     }else return failed('aimp_event_not_enabled');
    }
@@ -202,7 +211,9 @@ export function createAimpService({dbPath,roomService,now=Date.now}={}){
   const auth=authorization(task.roomId,ctx);if(!auth.ok)return auth;
   const previous=db.prepare('SELECT value_json FROM aimp_effects WHERE effect_id=?').get(input.effectId);
   const prior=previous?JSON.parse(previous.value_json):null;
-  if(prior&&prior.taskRef!==input.taskRef)return failed('aimp_effect_scope_mismatch');
+  if(task.roomId!==input.roomId||prior&&prior.taskRef!==input.taskRef)return failed('aimp_effect_scope_mismatch');
+  // A late observation may settle an existing effect, never rename it.
+  if(prior&&['logicalAction','clauseVersion','externalIdempotencyKey'].some(key=>input[key]!==undefined&&prior[key]!==input[key]))return failed('aimp_effect_conflict');
   if(!['completed','failed','unknown'].includes(input.state)||!prior||!['executing','unknown'].includes(prior.state)&&!(prior.state==='registered'&&input.state==='failed'&&input.evidence?.kind==='not-applied')){
    const current=checkExecution(input,ctx);if(!current.ok)return current;
   }else if(![task.principal,task.assignee].includes(address(ctx.actor)))return failed('aimp_actor_forbidden');
@@ -291,7 +302,7 @@ export function createAimpService({dbPath,roomService,now=Date.now}={}){
   },
   heartbeat(input,ctx){const result=checkExecution(input,ctx);if(!result.ok)return result;return tx(()=>{const task=readTask(input.taskRef);const leaseUntil=executionLeaseUntil(task);if(leaseUntil<=now())return failed('aimp_terms_expired');task.leaseUntil=leaseUntil;return append(eventFor({id:nonce('msg_'),roomId:task.roomId,threadId:task.threadId,taskRef:task.taskRef,act:'sys.lease_renewed',body:'执行主机续租。',targetEvent:{id:task.headId,hash:task.headHash},payload:{kind:'sys.lease_renewed@1',must_understand:true,execution_epoch:task.epoch,lease_until:new Date(task.leaseUntil).toISOString(),purpose:'fulfillment'}},{...ctx,requestSource:'system',actor:{kind:'system',service:'desktop'}}),task,ctx);});},
   getSession(roomId,ctx){const auth=authorization(roomId,ctx);return auth.ok?{ok:true,session:session(roomId)}:auth;},
-  status(){return {ok:true,specification:'3.1',wire:'1.0',profileClaim:null,experimental:true,capabilities:['effect-observation-v1','not-applied-terminal-observation-v1','room-artifact-reply-v1'],supportedEvents:Object.keys(schemas)};},
+  status(){return {ok:true,specification:'3.1',wire:'1.0',profileClaim:null,experimental:true,capabilities:['delivery-recorded-at-v1','effect-observation-v1','not-applied-terminal-observation-v1','room-artifact-reply-v1'],supportedEvents:Object.keys(schemas)};},
   close(){if(!closed){closed=true;db.close();lock.exec('ROLLBACK');lock.close();}}
  };
 }
